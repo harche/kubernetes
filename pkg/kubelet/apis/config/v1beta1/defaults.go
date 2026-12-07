@@ -314,7 +314,7 @@ func SetDefaults_KubeletConfiguration(obj *kubeletconfigv1beta1.KubeletConfigura
 	}
 
 	if obj.ClientCertificateKeyAlgorithm == nil {
-		obj.ClientCertificateKeyAlgorithm = ptr.To(kubeletconfigv1beta1.CertificateKeyAlgorithmDefault)
+		obj.ClientCertificateKeyAlgorithm = ptr.To(kubeletconfigv1beta1.ClientCertificateKeyAlgorithmDefault)
 	}
 	if obj.ServerCertificateKeyAlgorithm == nil {
 		obj.ServerCertificateKeyAlgorithm = ptr.To(kubeletconfigv1beta1.CertificateKeyAlgorithmDefault)

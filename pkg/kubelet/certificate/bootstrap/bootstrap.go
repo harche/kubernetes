@@ -33,9 +33,11 @@ import (
 	"k8s.io/klog/v2"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	restclient "k8s.io/client-go/rest"
@@ -46,6 +48,7 @@ import (
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/certificate/csr"
 	"k8s.io/client-go/util/keyutil"
+	"k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/certificate/keyalgorithm"
 )
@@ -122,6 +125,7 @@ func LoadClientConfig(logger klog.Logger, kubeconfigPath, bootstrapPath, certDir
 // On success, a kubeconfig file referencing the generated key and obtained certificate is written to kubeconfigPath.
 // The certificate and key file are stored in certDir.
 // A new private key is generated with keyAlgorithm; an existing key of a different algorithm is not reused.
+// For PreferMLDSA87 the key is ML-DSA-87, and an ECDSA P-384 key is used if the cluster refuses that request.
 func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName, keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType) error {
 	logger := klog.FromContext(ctx)
 	// Short-circuit if the kubeconfig file exists and is valid.
@@ -151,9 +155,11 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 		return fmt.Errorf("unable to build bootstrap cert store")
 	}
 
+	preferred, fallback := keyalgorithm.ClientKeyAlgorithms(keyAlgorithm, utilfeature.DefaultFeatureGate.Enabled(features.CertificateSigningRequestMLDSA))
+
 	var keyData []byte
 	if cert, err := store.Current(); err == nil {
-		if cert.PrivateKey != nil && keyMatches(keyAlgorithm, cert.PrivateKey) {
+		if cert.PrivateKey != nil && keyMatches(preferred, cert.PrivateKey) {
 			keyData, err = keyutil.MarshalPrivateKeyToPEM(cert.PrivateKey)
 			if err != nil {
 				keyData = nil
@@ -163,12 +169,12 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 	// Cache the private key in a separate file until CSR succeeds. This has to
 	// be a separate file because store.CurrentPath() points to a symlink
 	// managed by the store.
-	privKeyPath := tmpKeyPath(certDir, keyAlgorithm)
+	privKeyPath := tmpKeyPath(certDir, preferred)
 	if !verifyKeyData(keyData) {
 		logger.V(2).Info("No valid private key and/or certificate found, reusing existing private key or creating a new one")
 		// Always go through the cache file so that the key is reused on the
 		// next startup if the CSR fails.
-		keyData, err = loadOrGenerateKeyFile(privKeyPath, keyAlgorithm)
+		keyData, err = loadOrGenerateKeyFile(privKeyPath, preferred)
 		if err != nil {
 			return err
 		}
@@ -178,7 +184,7 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 		logger.Info("Error waiting for apiserver to come up", "err", err)
 	}
 
-	certData, err := requestNodeCertificate(ctx, bootstrapClient, keyData, nodeName)
+	certData, keyData, err := requestNodeCertificateWithFallback(ctx, bootstrapClient, keyData, nodeName, tmpKeyPath(certDir, fallback), fallback)
 	if err != nil {
 		return err
 	}
@@ -305,11 +311,16 @@ func loadOrGenerateKeyFile(keyPath string, keyAlgorithm *kubeletconfig.Certifica
 		}
 	}
 
+	return generateKeyFile(keyPath, keyAlgorithm)
+}
+
+// generateKeyFile generates a key of keyAlgorithm and writes it to keyPath.
+func generateKeyFile(keyPath string, keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType) ([]byte, error) {
 	key, err := keyalgorithm.KeyGeneratorFunc(keyAlgorithm)()
 	if err != nil {
 		return nil, fmt.Errorf("error generating key: %w", err)
 	}
-	data, err = keyutil.MarshalPrivateKeyToPEM(key)
+	data, err := keyutil.MarshalPrivateKeyToPEM(key)
 	if err != nil {
 		return nil, fmt.Errorf("error encoding key: %w", err)
 	}
@@ -367,6 +378,23 @@ func waitForServer(ctx context.Context, cfg restclient.Config, deadline time.Dur
 // certificate (pem-encoded). If there is any errors, or the watch timeouts, it
 // will return an error. This is intended for use on nodes (kubelet and
 // kubeadm).
+// requestNodeCertificateWithFallback requests a certificate for keyData. If the
+// API server rejects the request as invalid or the signer marks it Failed, and
+// fallback is set, it requests again with a new fallback key, which it caches
+// in fallbackKeyPath. It returns the certificate and its key.
+func requestNodeCertificateWithFallback(ctx context.Context, client clientset.Interface, keyData []byte, nodeName types.NodeName, fallbackKeyPath string, fallback *kubeletconfig.CertificateKeyAlgorithmType) (certData, certKeyData []byte, err error) {
+	certData, err = requestNodeCertificate(ctx, client, keyData, nodeName)
+	if err == nil || fallback == nil || !(apierrors.IsInvalid(err) || errors.Is(err, csr.ErrCertificateSigningRequestFailed)) {
+		return certData, keyData, err
+	}
+	klog.FromContext(ctx).Info("Certificate signing request with the preferred key type was refused, retrying with the fallback key type", "err", err)
+	if keyData, err = generateKeyFile(fallbackKeyPath, fallback); err != nil {
+		return nil, nil, err
+	}
+	certData, err = requestNodeCertificate(ctx, client, keyData, nodeName)
+	return certData, keyData, err
+}
+
 func requestNodeCertificate(ctx context.Context, client clientset.Interface, privateKeyData []byte, nodeName types.NodeName) (certData []byte, err error) {
 	subject := &pkix.Name{
 		Organization: []string{"system:nodes"},

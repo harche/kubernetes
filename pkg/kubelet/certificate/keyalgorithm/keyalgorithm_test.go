@@ -192,3 +192,85 @@ func TestMatches(t *testing.T) {
 		t.Error("Matches(nil, P-256 key) = true, want false")
 	}
 }
+
+func TestClientKeyGeneratorFuncs(t *testing.T) {
+	tests := []struct {
+		name         string
+		algorithm    *kubeletconfig.CertificateKeyAlgorithmType
+		mldsaEnabled bool
+		wantKey      string
+		wantFallback string // empty means no fallback
+	}{
+		{
+			name:         "PreferMLDSA87 tries ML-DSA-87 and falls back to P-384",
+			algorithm:    ptr.To(kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87),
+			mldsaEnabled: true,
+			wantKey:      "ML-DSA-87",
+			wantFallback: "P-384",
+		},
+		{
+			name:         "PreferMLDSA87 uses P-384 while the ML-DSA gate is off",
+			algorithm:    ptr.To(kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87),
+			mldsaEnabled: false,
+			wantKey:      "P-384",
+		},
+		{
+			name:         "explicit ML-DSA-87 has no fallback",
+			algorithm:    ptr.To(kubeletconfig.CertificateKeyAlgorithmMLDSA87),
+			mldsaEnabled: true,
+			wantKey:      "ML-DSA-87",
+		},
+		{
+			name:         "explicit ECDSA-P256 has no fallback",
+			algorithm:    ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP256),
+			mldsaEnabled: true,
+			wantKey:      "P-256",
+		},
+		{
+			name:         "nil uses P-384 with no fallback",
+			algorithm:    nil,
+			mldsaEnabled: true,
+			wantKey:      "P-384",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			generateKey, fallback := ClientKeyGeneratorFuncs(tc.algorithm, tc.mldsaEnabled)
+			if got := describeGeneratedKey(t, generateKey); got != tc.wantKey {
+				t.Errorf("key = %s, want %s", got, tc.wantKey)
+			}
+			switch {
+			case tc.wantFallback == "" && fallback != nil:
+				t.Errorf("unexpected fallback generating %s", describeGeneratedKey(t, fallback))
+			case tc.wantFallback != "" && fallback == nil:
+				t.Errorf("no fallback, want %s", tc.wantFallback)
+			case tc.wantFallback != "":
+				if got := describeGeneratedKey(t, fallback); got != tc.wantFallback {
+					t.Errorf("fallback key = %s, want %s", got, tc.wantFallback)
+				}
+			}
+		})
+	}
+}
+
+func describeGeneratedKey(t *testing.T, generateKey func() (crypto.Signer, error)) string {
+	t.Helper()
+	key, err := generateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch k := key.(type) {
+	case *ecdsa.PrivateKey:
+		return k.Curve.Params().Name
+	case *mldsa.PrivateKey:
+		switch k.PublicKey().Parameters() {
+		case mldsa.MLDSA44():
+			return "ML-DSA-44"
+		case mldsa.MLDSA65():
+			return "ML-DSA-65"
+		case mldsa.MLDSA87():
+			return "ML-DSA-87"
+		}
+	}
+	return "unexpected key type"
+}

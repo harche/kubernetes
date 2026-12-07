@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -210,6 +211,15 @@ type Config struct {
 	// for ECDSA the minimum curve size must be 256 bits. ML-DSA keys have no
 	// minimum requirement.
 	GenerateKey func() (crypto.Signer, error)
+	// FallbackGenerateKey is an optional function to generate the private key
+	// for a single attempt after a request made with a GenerateKey key was
+	// refused: rejected as invalid by the API server, or marked Failed by the
+	// signer. This lets a caller prefer a key type the cluster may not accept
+	// yet, such as ML-DSA, and still get a certificate. The attempt after the
+	// fallback uses GenerateKey again. A Denied request does not trigger the
+	// fallback, since denial is an approver's decision. It is ignored if
+	// GenerateKey is not set.
+	FallbackGenerateKey func() (crypto.Signer, error)
 	// Name is an optional string that will be used when writing log output
 	// via logger.WithName or returning errors from manager methods.
 	//
@@ -278,7 +288,12 @@ type manager struct {
 	requestedCertificateLifetime *time.Duration
 	getUsages                    func(privateKey interface{}) []certificates.KeyUsage
 	generateKey                  func() (crypto.Signer, error)
+	fallbackGenerateKey          func() (crypto.Signer, error)
 	forceRotation                bool
+
+	// useFallbackKey is set when the preferred key was refused, so that the
+	// next rotation attempt uses fallbackGenerateKey once.
+	useFallbackKey atomic.Bool
 
 	certStore Store
 
@@ -332,6 +347,7 @@ func NewManager(config *Config) (Manager, error) {
 		requestedCertificateLifetime: config.RequestedCertificateLifetime,
 		getUsages:                    getUsages,
 		generateKey:                  config.GenerateKey,
+		fallbackGenerateKey:          config.FallbackGenerateKey,
 		certStore:                    config.CertificateStore,
 		certificateRotation:          config.CertificateRotation,
 		certificateRenewFailure:      config.CertificateRenewFailure,
@@ -575,7 +591,8 @@ func (m *manager) rotateCerts(ctx context.Context) (bool, error) {
 	logger := klog.FromContext(ctx)
 	logger.V(2).Info("Rotating certificates")
 
-	template, csrPEM, keyPEM, privateKey, err := m.generateCSR()
+	fallback := m.generateKey != nil && m.fallbackGenerateKey != nil && m.useFallbackKey.Swap(false)
+	template, csrPEM, keyPEM, privateKey, err := m.generateCSR(fallback)
 	if err != nil {
 		utilruntime.HandleErrorWithContext(ctx, err, "Unable to generate a certificate signing request")
 		if m.certificateRenewFailure != nil {
@@ -607,6 +624,9 @@ func (m *manager) rotateCerts(ctx context.Context) (bool, error) {
 		if m.certificateRenewFailure != nil {
 			m.certificateRenewFailure.Inc()
 		}
+		if apierrors.IsInvalid(err) {
+			m.maybeUseFallbackKey(logger, fallback, err)
+		}
 		return false, m.updateServerError(err)
 	}
 
@@ -623,6 +643,9 @@ func (m *manager) rotateCerts(ctx context.Context) (bool, error) {
 		utilruntime.HandleErrorWithContext(ctx, err, "Certificate request was not signed")
 		if m.certificateRenewFailure != nil {
 			m.certificateRenewFailure.Inc()
+		}
+		if errors.Is(err, csr.ErrCertificateSigningRequestFailed) {
+			m.maybeUseFallbackKey(logger, fallback, err)
 		}
 		return false, nil
 	}
@@ -772,16 +795,30 @@ func (m *manager) updateServerError(err error) error {
 	return nil
 }
 
+// maybeUseFallbackKey makes the next rotation attempt use fallbackGenerateKey
+// after the preferred key was refused. A refused fallback key does not
+// re-arm it, so attempts alternate rather than sticking to the fallback.
+func (m *manager) maybeUseFallbackKey(logger klog.Logger, usedFallback bool, err error) {
+	if usedFallback || m.generateKey == nil || m.fallbackGenerateKey == nil {
+		return
+	}
+	logger.Info("Certificate signing request with the preferred key type was refused, retrying with the fallback key type", "err", err)
+	m.useFallbackKey.Store(true)
+}
+
 var generateKeyFunc = generateKeyFuncImpl
 
 func generateKeyFuncImpl() (crypto.Signer, error) {
 	return ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
 }
 
-func (m *manager) generateCSR() (template *x509.CertificateRequest, csrPEM []byte, keyPEM []byte, key interface{}, err error) {
+func (m *manager) generateCSR(useFallback bool) (template *x509.CertificateRequest, csrPEM []byte, keyPEM []byte, key interface{}, err error) {
 	generateKey := m.generateKey
-	if generateKey == nil {
+	switch {
+	case generateKey == nil:
 		generateKey = generateKeyFunc
+	case useFallback && m.fallbackGenerateKey != nil:
+		generateKey = m.fallbackGenerateKey
 	}
 	// Generate a new private key.
 	privateKey, err := generateKey()

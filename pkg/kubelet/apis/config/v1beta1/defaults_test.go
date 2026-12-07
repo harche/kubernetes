@@ -134,7 +134,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          nil,
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
@@ -382,7 +382,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(false),
 				LocalStorageCapacityIsolation: ptr.To(false),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          ptr.To(false),
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
@@ -705,7 +705,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    "/custom/path",
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          ptr.To(true),
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
@@ -807,7 +807,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          nil,
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
@@ -909,7 +909,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          nil,
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
@@ -1011,7 +1011,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				CrashLoopBackOff: v1beta1.CrashLoopBackOffConfig{
 					MaxContainerRestartPeriod: &metav1.Duration{Duration: MaxContainerBackOff},
@@ -1113,7 +1113,7 @@ func TestSetDefaultsKubeletConfiguration(t *testing.T) {
 				RegisterNode:                  ptr.To(true),
 				LocalStorageCapacityIsolation: ptr.To(true),
 				PodLogsDir:                    DefaultPodLogsDir,
-				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
+				ClientCertificateKeyAlgorithm: ptr.To(v1beta1.ClientCertificateKeyAlgorithmDefault),
 				ServerCertificateKeyAlgorithm: ptr.To(v1beta1.CertificateKeyAlgorithmDefault),
 				SingleProcessOOMKill:          nil,
 				CrashLoopBackOff:              v1beta1.CrashLoopBackOffConfig{},

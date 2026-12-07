@@ -43,9 +43,12 @@ import (
 
 	certapi "k8s.io/api/certificates/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -605,6 +608,93 @@ func TestClientCertificateManagerDefaultKeyAlgorithm(t *testing.T) {
 	verifyCertReloaded(t, m, certDir, csrPEM)
 }
 
+func TestClientCertificateManagerPreferMLDSA87(t *testing.T) {
+	tests := []struct {
+		name         string
+		mldsaGate    bool
+		rejectMLDSA  bool
+		wantAttempts []string // key of the CSR in each RotateCerts call; the last one succeeds
+	}{
+		{
+			name:         "cluster accepts ML-DSA",
+			mldsaGate:    true,
+			wantAttempts: []string{"ML-DSA-87"},
+		},
+		{
+			name:         "cluster rejects ML-DSA: falls back to P-384",
+			mldsaGate:    true,
+			rejectMLDSA:  true,
+			wantAttempts: []string{"ML-DSA-87", "P-384"},
+		},
+		{
+			name:         "gate disabled on the kubelet: P-384 without trying ML-DSA",
+			mldsaGate:    false,
+			wantAttempts: []string{"P-384"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CertificateSigningRequestMLDSA, tc.mldsaGate)
+			certDir := t.TempDir()
+			_, _, s, capturedCSR := setupTestCSRServer(t, func(srv *testCSRServer) { srv.rejectMLDSA = tc.rejectMLDSA })
+			defer s.Close()
+
+			m, err := NewKubeletClientCertificateManager(
+				ktesting.Init(t).Logger(),
+				certDir,
+				types.NodeName("test-node"),
+				nil, nil, "", "",
+				func(current *tls.Certificate) (clientset.Interface, error) {
+					return clientset.NewForConfig(&restclient.Config{
+						Host:          s.URL,
+						ContentConfig: restclient.ContentConfig{ContentType: runtime.ContentTypeJSON},
+					})
+				},
+				ptr.To(kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for i, want := range tc.wantAttempts {
+				ok, err := m.(rotater).RotateCerts()
+				if err != nil {
+					t.Fatalf("attempt %d: RotateCerts: %v", i+1, err)
+				}
+				if got := csrKeyName(t, capturedCSR()); got != want {
+					t.Errorf("attempt %d: CSR key = %s, want %s", i+1, got, want)
+				}
+				if last := i == len(tc.wantAttempts)-1; ok != last {
+					t.Fatalf("attempt %d: RotateCerts succeeded = %v, want %v", i+1, ok, last)
+				}
+			}
+			verifyCertReloaded(t, m, certDir, capturedCSR())
+		})
+	}
+}
+
+func csrKeyName(t *testing.T, csrPEM []byte) string {
+	t.Helper()
+	block, _ := pem.Decode(csrPEM)
+	if block == nil {
+		t.Fatal("no CSR was captured")
+	}
+	cr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch k := cr.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		return k.Curve.Params().Name
+	case *mldsa.PublicKey:
+		if k.Parameters() == mldsa.MLDSA87() {
+			return "ML-DSA-87"
+		}
+		return "other ML-DSA"
+	}
+	return fmt.Sprintf("%T", cr.PublicKey)
+}
+
 func TestServerCertificateManagerMLDSA(t *testing.T) {
 	certDir := t.TempDir()
 	_, _, s, capturedCSR := setupTestCSRServer(t)
@@ -648,7 +738,7 @@ func TestServerCertificateManagerMLDSA(t *testing.T) {
 	verifyCertReloaded(t, m, certDir, csrPEM)
 }
 
-func setupTestCSRServer(t *testing.T) (*ecdsa.PrivateKey, *x509.Certificate, *httptest.Server, func() []byte) {
+func setupTestCSRServer(t *testing.T, opts ...func(*testCSRServer)) (*ecdsa.PrivateKey, *x509.Certificate, *httptest.Server, func() []byte) {
 	t.Helper()
 	serverPrivateKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
 	if err != nil {
@@ -666,6 +756,9 @@ func setupTestCSRServer(t *testing.T) (*ecdsa.PrivateKey, *x509.Certificate, *ht
 		serverPrivateKey: serverPrivateKey,
 		serverCA:         serverCA,
 		onCSR:            func(pem []byte) { mu.Lock(); csrPEM = pem; mu.Unlock() },
+	}
+	for _, opt := range opts {
+		opt(srv)
 	}
 	return serverPrivateKey, serverCA, httptest.NewServer(srv), func() []byte {
 		mu.Lock()
@@ -764,6 +857,9 @@ type testCSRServer struct {
 	serverPrivateKey *ecdsa.PrivateKey
 	serverCA         *x509.Certificate
 	onCSR            func(csrPEM []byte)
+	// rejectMLDSA makes CSR creation fail the way an API server without
+	// CertificateSigningRequestMLDSA does.
+	rejectMLDSA bool
 
 	lock sync.Mutex
 	csr  *certapi.CertificateSigningRequest
@@ -798,6 +894,22 @@ func (s *testCSRServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 		if s.onCSR != nil {
 			s.onCSR(csr.Spec.Request)
+		}
+		if s.rejectMLDSA {
+			if cr, err := capihelper.ParseCSR(csr.Spec.Request); err == nil {
+				if _, ok := cr.PublicKey.(*mldsa.PublicKey); ok {
+					status := apierrors.NewInvalid(schema.GroupKind{Group: "certificates.k8s.io", Kind: "CertificateSigningRequest"}, csr.Name, field.ErrorList{
+						field.Invalid(field.NewPath("spec", "request"), "", "ML-DSA keys cannot be used for requests"),
+					}).ErrStatus
+					status.Kind, status.APIVersion = "Status", "v1"
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(int(status.Code))
+					if err := json.NewEncoder(w).Encode(&status); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")

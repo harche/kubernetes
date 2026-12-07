@@ -138,8 +138,16 @@ const (
 	CertificateKeyAlgorithmMLDSA65 CertificateKeyAlgorithmType = "ML-DSA-65"
 	// CertificateKeyAlgorithmMLDSA87 defines the ML-DSA-87 key algorithm variant.
 	CertificateKeyAlgorithmMLDSA87 CertificateKeyAlgorithmType = "ML-DSA-87"
-	// CertificateKeyAlgorithmDefault is the default key algorithm (ECDSA P-384).
+	// CertificateKeyAlgorithmPreferMLDSA87 requests an ML-DSA-87 key and, if the
+	// API server rejects the request as invalid or the signer marks it Failed,
+	// uses an ECDSA P-384 key for the next attempt. The attempt after that uses
+	// ML-DSA-87 again. Only valid for clientCertificateKeyAlgorithm.
+	CertificateKeyAlgorithmPreferMLDSA87 CertificateKeyAlgorithmType = "PreferMLDSA87"
+	// CertificateKeyAlgorithmDefault is the default for serverCertificateKeyAlgorithm
+	// and the fallback for CertificateKeyAlgorithmPreferMLDSA87 (ECDSA P-384).
 	CertificateKeyAlgorithmDefault = CertificateKeyAlgorithmECDSAP384
+	// ClientCertificateKeyAlgorithmDefault is the default for clientCertificateKeyAlgorithm.
+	ClientCertificateKeyAlgorithmDefault = CertificateKeyAlgorithmPreferMLDSA87
 )
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -257,9 +265,14 @@ type KubeletConfiguration struct {
 	// next CSR.
 	// Note: ML-DSA algorithms require TLS 1.3 and peers that support the selected
 	// signature algorithm. Go rejects ML-DSA certificates under TLS 1.2.
-	// Valid values are: "ECDSA-P256", "ECDSA-P384", "RSA-2048", "RSA-3072", "RSA-4096",
-	// "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
-	// When omitted, defaults to "ECDSA-P384".
+	// Valid values are: "PreferMLDSA87", "ECDSA-P256", "ECDSA-P384", "RSA-2048",
+	// "RSA-3072", "RSA-4096", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
+	// "PreferMLDSA87" requests an ML-DSA-87 key and falls back to ECDSA-P384 for
+	// one attempt when the API server rejects the request as invalid or the
+	// signer marks it Failed, for example when the cluster does not accept ML-DSA
+	// yet. It also uses ECDSA-P384 while the CertificateSigningRequestMLDSA
+	// feature gate is disabled on the kubelet. Any other value is used as-is.
+	// When omitted, defaults to "PreferMLDSA87".
 	// +optional
 	ClientCertificateKeyAlgorithm *CertificateKeyAlgorithmType `json:"clientCertificateKeyAlgorithm,omitempty"`
 	// serverCertificateKeyAlgorithm specifies the key algorithm to use when generating

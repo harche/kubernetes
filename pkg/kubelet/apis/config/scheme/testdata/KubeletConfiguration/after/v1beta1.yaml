@@ -14,7 +14,7 @@ authorization:
     cacheUnauthorizedTTL: 30s
 cgroupDriver: cgroupfs
 cgroupsPerQOS: true
-clientCertificateKeyAlgorithm: ECDSA-P384
+clientCertificateKeyAlgorithm: PreferMLDSA87
 configMapAndSecretChangeDetectionStrategy: Watch
 containerLogMaxFiles: 5
 containerLogMaxSize: 10Mi

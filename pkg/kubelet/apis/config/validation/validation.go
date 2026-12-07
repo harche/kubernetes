@@ -185,10 +185,17 @@ func ValidateKubeletConfiguration(kc *kubeletconfig.KubeletConfiguration, featur
 	if kc.ServerTLSBootstrap && !localFeatureGate.Enabled(features.RotateKubeletServerCertificate) {
 		allErrors = append(allErrors, fmt.Errorf("invalid configuration: serverTLSBootstrap %v requires feature gate RotateKubeletServerCertificate", kc.ServerTLSBootstrap))
 	}
-	if kc.ClientCertificateKeyAlgorithm != nil && !slices.Contains(kubeletconfig.ValidCertificateKeyAlgorithms, *kc.ClientCertificateKeyAlgorithm) {
+	if kc.ClientCertificateKeyAlgorithm != nil && *kc.ClientCertificateKeyAlgorithm != kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87 &&
+		!slices.Contains(kubeletconfig.ValidCertificateKeyAlgorithms, *kc.ClientCertificateKeyAlgorithm) {
 		allErrors = append(allErrors, fmt.Errorf("invalid configuration: clientCertificateKeyAlgorithm %q is not a supported algorithm", *kc.ClientCertificateKeyAlgorithm))
 	}
-	if kc.ServerCertificateKeyAlgorithm != nil && !slices.Contains(kubeletconfig.ValidCertificateKeyAlgorithms, *kc.ServerCertificateKeyAlgorithm) {
+	switch {
+	case kc.ServerCertificateKeyAlgorithm == nil:
+	case *kc.ServerCertificateKeyAlgorithm == kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87:
+		// The kubelet cannot tell when a client fails to verify an ML-DSA serving
+		// certificate, so there is nothing to fall back on.
+		allErrors = append(allErrors, fmt.Errorf("invalid configuration: serverCertificateKeyAlgorithm %q is only supported for clientCertificateKeyAlgorithm; set an explicit algorithm such as %q", *kc.ServerCertificateKeyAlgorithm, kubeletconfig.CertificateKeyAlgorithmECDSAP384))
+	case !slices.Contains(kubeletconfig.ValidCertificateKeyAlgorithms, *kc.ServerCertificateKeyAlgorithm):
 		allErrors = append(allErrors, fmt.Errorf("invalid configuration: serverCertificateKeyAlgorithm %q is not a supported algorithm", *kc.ServerCertificateKeyAlgorithm))
 	}
 	if keyalgorithm.IsMLDSA(kc.ServerCertificateKeyAlgorithm) {

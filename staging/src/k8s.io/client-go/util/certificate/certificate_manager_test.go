@@ -22,9 +22,11 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	cryptorand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -1318,7 +1320,7 @@ func TestGenerateKeyConfig(t *testing.T) {
 				now:         time.Now,
 				ctx:         ctx,
 			}
-			_, _, _, key, err := m.generateCSR()
+			_, _, _, key, err := m.generateCSR(false)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Errorf("expected error %v, got %v", tc.wantErr, err)
@@ -1391,6 +1393,7 @@ const (
 	createError
 	watchError
 	certificateSigningRequestDenied
+	certificateSigningRequestFailed
 )
 
 type fakeClient struct {
@@ -1506,6 +1509,10 @@ func (w *fakeWatch) ResultChan() <-chan watch.Event {
 			condition = certificatesv1.CertificateSigningRequestCondition{
 				Type: certificatesv1.CertificateDenied,
 			}
+		} else if w.failureType == certificateSigningRequestFailed {
+			condition = certificatesv1.CertificateSigningRequestCondition{
+				Type: certificatesv1.CertificateFailed,
+			}
 		} else {
 			condition = certificatesv1.CertificateSigningRequestCondition{
 				Type: certificatesv1.CertificateApproved,
@@ -1527,6 +1534,10 @@ func (w *fakeWatch) ResultChan() <-chan watch.Event {
 		if w.failureType == certificateSigningRequestDenied {
 			condition = certificatesv1beta1.CertificateSigningRequestCondition{
 				Type: certificatesv1beta1.CertificateDenied,
+			}
+		} else if w.failureType == certificateSigningRequestFailed {
+			condition = certificatesv1beta1.CertificateSigningRequestCondition{
+				Type: certificatesv1beta1.CertificateFailed,
 			}
 		} else {
 			condition = certificatesv1beta1.CertificateSigningRequestCondition{
@@ -1641,5 +1652,89 @@ func TestDefaultGenerateKeyIsP384(t *testing.T) {
 	}
 	if ecKey.Curve != elliptic.P384() {
 		t.Errorf("default key curve = %s, want P-384", ecKey.Curve.Params().Name)
+	}
+}
+
+func TestRotateCertsFallbackKey(t *testing.T) {
+	invalid := apierrors.NewInvalid(schema.GroupKind{Group: "certificates.k8s.io", Kind: "CertificateSigningRequest"}, "",
+		nil)
+	forbidden := apierrors.NewForbidden(certificatesv1.Resource("certificatesigningrequests"), "", errors.New("not allowed"))
+
+	tests := []struct {
+		name       string
+		client     fakeClient
+		noFallback bool
+		// Curves of the keys in the CSRs of three consecutive rotation attempts.
+		wantCurves []string
+	}{
+		{
+			name:       "rejected as invalid at creation: one attempt with the fallback key",
+			client:     fakeClient{failureType: createError, err: invalid},
+			wantCurves: []string{"P-521", "P-384", "P-521"},
+		},
+		{
+			name:       "marked Failed by the signer: one attempt with the fallback key",
+			client:     fakeClient{failureType: certificateSigningRequestFailed},
+			wantCurves: []string{"P-521", "P-384", "P-521"},
+		},
+		{
+			name:       "forbidden at creation: no fallback",
+			client:     fakeClient{failureType: createError, err: forbidden},
+			wantCurves: []string{"P-521", "P-521", "P-521"},
+		},
+		{
+			name:       "denied by an approver: no fallback",
+			client:     fakeClient{failureType: certificateSigningRequestDenied},
+			wantCurves: []string{"P-521", "P-521", "P-521"},
+		},
+		{
+			name:       "no fallback configured",
+			client:     fakeClient{failureType: createError, err: invalid},
+			noFallback: true,
+			wantCurves: []string{"P-521", "P-521", "P-521"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			var curves []string
+			client := newClientset(tc.client)
+			client.PrependReactor("create", "certificatesigningrequests", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				var request []byte
+				switch req := action.(clienttesting.CreateAction).GetObject().(type) {
+				case *certificatesv1.CertificateSigningRequest:
+					request = req.Spec.Request
+				case *certificatesv1beta1.CertificateSigningRequest:
+					request = req.Spec.Request
+				}
+				block, _ := pem.Decode(request)
+				cr, err := x509.ParseCertificateRequest(block.Bytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				curves = append(curves, cr.PublicKey.(*ecdsa.PublicKey).Curve.Params().Name)
+				return false, nil, nil
+			})
+
+			m := manager{
+				getTemplate: func() *x509.CertificateRequest { return &x509.CertificateRequest{} },
+				clientsetFn: func(_ *tls.Certificate) (clientset.Interface, error) { return client, nil },
+				signerName:  certificatesv1.KubeAPIServerClientKubeletSignerName,
+				generateKey: func() (crypto.Signer, error) { return ecdsa.GenerateKey(elliptic.P521(), cryptorand.Reader) },
+				now:         time.Now,
+				ctx:         ctx,
+			}
+			if !tc.noFallback {
+				m.fallbackGenerateKey = func() (crypto.Signer, error) { return ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader) }
+			}
+			for range tc.wantCurves {
+				if success, _ := m.rotateCerts(ctx); success {
+					t.Fatal("rotateCerts succeeded, want every attempt refused")
+				}
+			}
+			if strings.Join(curves, ",") != strings.Join(tc.wantCurves, ",") {
+				t.Errorf("CSR key curves = %v, want %v", curves, tc.wantCurves)
+			}
+		})
 	}
 }

@@ -257,7 +257,8 @@ func NewKubeletClientCertificateManager(
 		CertificateStore:        certificateStore,
 		CertificateRenewFailure: certificateRenewFailure,
 	}
-	config.GenerateKey = keyalgorithm.KeyGeneratorFunc(keyAlgorithm)
+	config.GenerateKey, config.FallbackGenerateKey = keyalgorithm.ClientKeyGeneratorFuncs(keyAlgorithm,
+		utilfeature.DefaultFeatureGate.Enabled(features.CertificateSigningRequestMLDSA))
 	m, err := certificate.NewManager(&config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize client certificate manager: %v", err)

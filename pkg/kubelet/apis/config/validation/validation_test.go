@@ -952,6 +952,19 @@ func TestValidateKubeletConfiguration(t *testing.T) {
 				return conf
 			},
 		}, {
+			name: "valid ClientCertificateKeyAlgorithm PreferMLDSA87",
+			configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
+				conf.ClientCertificateKeyAlgorithm = ptr.To(kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87)
+				return conf
+			},
+		}, {
+			name: "invalid ServerCertificateKeyAlgorithm PreferMLDSA87",
+			configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
+				conf.ServerCertificateKeyAlgorithm = ptr.To(kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87)
+				return conf
+			},
+			errMsg: `invalid configuration: serverCertificateKeyAlgorithm "PreferMLDSA87" is only supported for clientCertificateKeyAlgorithm; set an explicit algorithm such as "ECDSA-P384"`,
+		}, {
 			name: "valid ClientCertificateKeyAlgorithm nil",
 			configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
 				conf.ClientCertificateKeyAlgorithm = nil

@@ -21,6 +21,7 @@ import (
 	"crypto"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -175,6 +176,10 @@ func create(ctx context.Context, client clientset.Interface, csr *certificatesv1
 	return v1beta1req.Name, v1beta1req.UID, nil
 }
 
+// ErrCertificateSigningRequestFailed is wrapped by the error WaitForCertificate
+// returns when the signer sets the Failed condition on the request.
+var ErrCertificateSigningRequestFailed = errors.New("certificate signing request failed")
+
 // WaitForCertificate waits for a certificate to be issued until timeout, or returns an error.
 func WaitForCertificate(ctx context.Context, client clientset.Interface, reqName string, reqUID types.UID) (certData []byte, err error) {
 	fieldSelector := fields.OneTermEqualSelector("metadata.name", reqName).String()
@@ -261,7 +266,7 @@ func WaitForCertificate(ctx context.Context, client clientset.Interface, reqName
 						return false, fmt.Errorf("certificate signing request is denied, reason: %v, message: %v", c.Reason, c.Message)
 					}
 					if c.Type == certificatesv1.CertificateFailed {
-						return false, fmt.Errorf("certificate signing request failed, reason: %v, message: %v", c.Reason, c.Message)
+						return false, fmt.Errorf("%w, reason: %v, message: %v", ErrCertificateSigningRequestFailed, c.Reason, c.Message)
 					}
 					if c.Type == certificatesv1.CertificateApproved {
 						approved = true
@@ -286,7 +291,7 @@ func WaitForCertificate(ctx context.Context, client clientset.Interface, reqName
 						return false, fmt.Errorf("certificate signing request is denied, reason: %v, message: %v", c.Reason, c.Message)
 					}
 					if c.Type == certificatesv1beta1.CertificateFailed {
-						return false, fmt.Errorf("certificate signing request failed, reason: %v, message: %v", c.Reason, c.Message)
+						return false, fmt.Errorf("%w, reason: %v, message: %v", ErrCertificateSigningRequestFailed, c.Reason, c.Message)
 					}
 					if c.Type == certificatesv1beta1.CertificateApproved {
 						approved = true
@@ -310,6 +315,10 @@ func WaitForCertificate(ctx context.Context, client clientset.Interface, reqName
 	)
 	if wait.Interrupted(err) {
 		return nil, wait.ErrorInterrupted(nil)
+	}
+	if errors.Is(err, ErrCertificateSigningRequestFailed) {
+		// formatError drops the wrapping; callers need errors.Is to see it.
+		return nil, fmt.Errorf("cannot watch on the certificate signing request: %w", err)
 	}
 	if err != nil {
 		return nil, formatError("cannot watch on the certificate signing request: %v", err)

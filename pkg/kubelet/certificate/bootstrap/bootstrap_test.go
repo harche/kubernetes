@@ -18,6 +18,11 @@ package bootstrap
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	certificatesclient "k8s.io/client-go/kubernetes/typed/certificates/v1beta1"
@@ -558,4 +564,144 @@ func TestTmpKeyPathKeepsMLDSAOutOfLegacyFile(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", algo, got, want)
 		}
 	}
+}
+
+func TestRequestNodeCertificateWithFallback(t *testing.T) {
+	p384 := ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP384)
+	tests := []struct {
+		name     string
+		refusal  string // how the cluster treats an ML-DSA request: "", "invalid", "failed" or "denied"
+		fallback *kubeletconfig.CertificateKeyAlgorithmType
+		wantKeys []string // key of each CSR created
+		wantErr  bool
+	}{
+		{name: "ML-DSA accepted", fallback: p384, wantKeys: []string{"ML-DSA-87"}},
+		{name: "rejected as invalid: falls back", refusal: "invalid", fallback: p384, wantKeys: []string{"ML-DSA-87", "P-384"}},
+		{name: "marked Failed by the signer: falls back", refusal: "failed", fallback: p384, wantKeys: []string{"ML-DSA-87", "P-384"}},
+		{name: "denied: no fallback", refusal: "denied", fallback: p384, wantKeys: []string{"ML-DSA-87"}, wantErr: true},
+		{name: "no fallback configured", refusal: "invalid", wantKeys: []string{"ML-DSA-87"}, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			dir := t.TempDir()
+			mldsa87 := ptr.To(kubeletconfig.CertificateKeyAlgorithmMLDSA87)
+			keyData, err := loadOrGenerateKeyFile(tmpKeyPath(dir, mldsa87), mldsa87)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var keys []string
+			client := fake.NewSimpleClientset()
+			client.PrependReactor("create", "certificatesigningrequests", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				req := action.(clienttesting.CreateAction).GetObject().(*certificatesv1.CertificateSigningRequest)
+				keys = append(keys, csrKeyName(t, req.Spec.Request))
+				if keys[len(keys)-1] == "ML-DSA-87" && tc.refusal == "invalid" {
+					return true, nil, apierrors.NewInvalid(schema.GroupKind{Group: "certificates.k8s.io", Kind: "CertificateSigningRequest"}, req.Name, nil)
+				}
+				return true, &certificatesv1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{Name: req.Name, UID: "fake-uid"}}, nil
+			})
+			client.PrependReactor("list", "certificatesigningrequests", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				return true, &certificatesv1.CertificateSigningRequestList{}, nil
+			})
+			client.PrependWatchReactor("certificatesigningrequests", func(action clienttesting.Action) (bool, watch.Interface, error) {
+				condition := certificatesv1.CertificateSigningRequestCondition{Type: certificatesv1.CertificateApproved}
+				var certificate []byte
+				switch {
+				case keys[len(keys)-1] == "ML-DSA-87" && tc.refusal == "failed":
+					condition.Type = certificatesv1.CertificateFailed
+				case keys[len(keys)-1] == "ML-DSA-87" && tc.refusal == "denied":
+					condition.Type = certificatesv1.CertificateDenied
+				default:
+					certificate = []byte("issued certificate")
+				}
+				w := watch.NewFakeWithOptions(watch.FakeOptions{ChannelSize: 1, Logger: new(tCtx.Logger())})
+				w.Add(&certificatesv1.CertificateSigningRequest{
+					ObjectMeta: metav1.ObjectMeta{UID: "fake-uid"},
+					Status: certificatesv1.CertificateSigningRequestStatus{
+						Conditions:  []certificatesv1.CertificateSigningRequestCondition{condition},
+						Certificate: certificate,
+					},
+				})
+				w.Stop()
+				return true, w, nil
+			})
+
+			certData, certKeyData, err := requestNodeCertificateWithFallback(tCtx, client, keyData, "fake-node-name", tmpKeyPath(dir, tc.fallback), tc.fallback)
+			if fmt.Sprint(keys) != fmt.Sprint(tc.wantKeys) {
+				t.Errorf("CSR keys = %v, want %v", keys, tc.wantKeys)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if certData == nil {
+				t.Fatal("no certificate returned")
+			}
+			key, err := keyutil.ParsePrivateKeyPEM(certKeyData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.wantKeys[len(tc.wantKeys)-1]
+			if got := publicKeyName(publicKeyOf(t, key)); got != want {
+				t.Errorf("returned key = %s, want %s", got, want)
+			}
+			cachePath := tmpKeyPath(dir, mldsa87)
+			if want != "ML-DSA-87" {
+				cachePath = tmpKeyPath(dir, tc.fallback)
+			}
+			onDisk, err := os.ReadFile(cachePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(onDisk, certKeyData) {
+				t.Error("cached key differs from the key the certificate was issued for")
+			}
+			// A kubelet rolled back to before 1.38 reads this file and cannot parse ML-DSA keys.
+			if legacy, err := os.ReadFile(filepath.Join(dir, tmpPrivateKeyFile)); err == nil {
+				if key, err := keyutil.ParsePrivateKeyPEM(legacy); err != nil || publicKeyName(publicKeyOf(t, key)) == "ML-DSA-87" {
+					t.Errorf("%s holds a key older kubelets cannot read", tmpPrivateKeyFile)
+				}
+			}
+		})
+	}
+}
+
+func csrKeyName(t *testing.T, csrPEM []byte) string {
+	t.Helper()
+	block, _ := pem.Decode(csrPEM)
+	if block == nil {
+		t.Fatal("CSR is not PEM encoded")
+	}
+	cr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return publicKeyName(cr.PublicKey)
+}
+
+func publicKeyOf(t *testing.T, key any) any {
+	t.Helper()
+	signer, ok := key.(interface{ Public() crypto.PublicKey })
+	if !ok {
+		t.Fatalf("key %T has no public key", key)
+	}
+	return signer.Public()
+}
+
+func publicKeyName(pub any) string {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		return k.Curve.Params().Name
+	case *mldsa.PublicKey:
+		if k.Parameters() == mldsa.MLDSA87() {
+			return "ML-DSA-87"
+		}
+	}
+	return fmt.Sprintf("%T", pub)
 }

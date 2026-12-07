@@ -26,6 +26,7 @@ import (
 	"fmt"
 
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/utils/ptr"
 )
 
 // KeyGeneratorFunc returns a GenerateKey function for the specified algorithm.
@@ -94,6 +95,33 @@ func Matches(algorithm *kubeletconfig.CertificateKeyAlgorithmType, pub crypto.Pu
 	default:
 		return false
 	}
+}
+
+// ClientKeyAlgorithms resolves the client certificate key algorithm into the
+// algorithm to request first and, for CertificateKeyAlgorithmPreferMLDSA87, the
+// algorithm to request if the cluster refuses the first one. mldsaEnabled
+// reports whether the CertificateSigningRequestMLDSA feature gate is enabled on
+// the kubelet; while it is not, PreferMLDSA87 requests ECDSA P-384 directly.
+// The fallback is nil for every other algorithm.
+func ClientKeyAlgorithms(algorithm *kubeletconfig.CertificateKeyAlgorithmType, mldsaEnabled bool) (preferred, fallback *kubeletconfig.CertificateKeyAlgorithmType) {
+	if algorithm == nil || *algorithm != kubeletconfig.CertificateKeyAlgorithmPreferMLDSA87 {
+		return algorithm, nil
+	}
+	p384 := ptr.To(kubeletconfig.CertificateKeyAlgorithmDefault)
+	if !mldsaEnabled {
+		return p384, nil
+	}
+	return ptr.To(kubeletconfig.CertificateKeyAlgorithmMLDSA87), p384
+}
+
+// ClientKeyGeneratorFuncs returns key generators for the algorithms that
+// ClientKeyAlgorithms resolves. The fallback is nil when there is none.
+func ClientKeyGeneratorFuncs(algorithm *kubeletconfig.CertificateKeyAlgorithmType, mldsaEnabled bool) (generateKey, fallbackGenerateKey func() (crypto.Signer, error)) {
+	preferred, fallback := ClientKeyAlgorithms(algorithm, mldsaEnabled)
+	if fallback == nil {
+		return KeyGeneratorFunc(preferred), nil
+	}
+	return KeyGeneratorFunc(preferred), KeyGeneratorFunc(fallback)
 }
 
 // IsMLDSA reports whether algorithm is an ML-DSA variant. TLS only defines the
